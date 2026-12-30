@@ -173,6 +173,20 @@ pub struct StartParams {
     /// Refinement rounds after the first build (default 2).
     #[serde(default)]
     pub rounds: Option<u32>,
+    /// Keep the same builder session choosing safe tasks after each checked attempt, until
+    /// rebuild_stop, a spending/progress guard, or the builder's exact no-more-work reply.
+    /// Default false. A coding agent (Caller::Agent) can't enable this itself.
+    #[serde(default)]
+    pub autonomous: bool,
+    /// Bound the autonomous continuations after the initial attempt. Without a bound the session
+    /// runs until it is stopped. Only valid with `autonomous: true`.
+    #[serde(default)]
+    pub autonomous_turn_limit: Option<u32>,
+    /// Answer routine ACP permission requests through the project's approval policy without
+    /// waiting (YOLO). Clean room, explicit refusals and consent gates still apply. Only the
+    /// person can enable this in the app or CLI; MCP and agent callers are refused.
+    #[serde(default)]
+    pub yolo: bool,
     /// Pictures of the original (absolute paths): the look the person expects. They're copied
     /// into the project's reference/ folder for the builder.
     #[serde(default)]
@@ -404,9 +418,26 @@ fn rebuild_questions_list(_ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutpu
     Ok(ToolOutput::Value(json!({"count": questions.len(), "questions": questions})))
 }
 
+/// Who may ask for the autonomous and YOLO run modes. The modes are explicit and default off;
+/// a coding agent must not perpetuate itself or remove its own approval prompts.
+fn validate_autonomy_request(caller: craft_anything_engine::Caller, autonomous: bool, turn_limit: Option<u32>, yolo: bool) -> Result<(), ToolError> {
+    if turn_limit.is_some() && !autonomous {
+        return Err(ToolError::invalid("autonomous_turn_limit requires autonomous: true."));
+    }
+    if yolo && matches!(caller, craft_anything_engine::Caller::Mcp | craft_anything_engine::Caller::Agent) {
+        return Err(ToolError::invalid("YOLO auto-approve can only be turned on by the person in the app or the CLI."));
+    }
+    if autonomous && matches!(caller, craft_anything_engine::Caller::Agent) {
+        return Err(ToolError::invalid("A coding agent can't start an autonomous session itself.")
+            .with_remediation("A person can start it in the app, the CLI or an MCP client, and stop it with rebuild_stop."));
+    }
+    Ok(())
+}
+
 /// Start a build: a new project, or a follow-up on an existing one, through the run queue.
 fn rebuild_start(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
     let p: StartParams = parse_params(params)?;
+    validate_autonomy_request(ctx.caller, p.autonomous, p.autonomous_turn_limit, p.yolo)?;
     let engine = engine(ctx).ok_or_else(|| {
         ToolError::new(ErrorCode::FeatureMissing, "Building isn't available in this engine.").with_remediation("Use the app or `craft-anything-cli rebuild`.")
     })?;
@@ -483,6 +514,9 @@ fn rebuild_start(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolErr
         message,
         continuing: p.resume,
         max_rounds: p.rounds.unwrap_or(2),
+        autonomous: p.autonomous,
+        autonomous_turn_limit: p.autonomous_turn_limit,
+        auto_approve: p.yolo,
         beginner: false,
         clean_room: Some(ctx.session.clean_room()),
         ..RunOptions::default()
@@ -645,6 +679,20 @@ mod tests {
             builder_notice: None,
             builder_replacement: None,
         }
+    }
+
+    #[test]
+    fn autonomy_modes_are_explicit_and_agents_cannot_enable_them() {
+        assert!(validate_autonomy_request(Caller::Cli, true, Some(2), true).is_ok());
+        assert!(validate_autonomy_request(Caller::Mcp, true, None, false).is_ok(), "a person using MCP can start and stop an autonomous session");
+        for caller in [Caller::Mcp, Caller::Agent] {
+            let error = validate_autonomy_request(caller, false, None, true).unwrap_err();
+            assert!(error.message.contains("only be turned on by the person"), "{caller:?}: {error:?}");
+        }
+        let error = validate_autonomy_request(Caller::Agent, true, Some(1), false).unwrap_err();
+        assert!(error.message.contains("can't start an autonomous session"), "{error:?}");
+        let error = validate_autonomy_request(Caller::Cli, false, Some(1), false).unwrap_err();
+        assert!(error.message.contains("requires autonomous"), "{error:?}");
     }
 
     #[test]

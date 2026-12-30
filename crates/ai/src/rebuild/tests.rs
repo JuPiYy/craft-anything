@@ -10,6 +10,9 @@ mod note_progress;
 #[path = "stall_tests.rs"]
 mod stall;
 
+#[path = "autonomous_tests.rs"]
+mod autonomous;
+
 #[path = "brief_stage_tests.rs"]
 mod brief_stage;
 
@@ -2385,6 +2388,61 @@ mod picking_up_a_build {
 
     fn prompts_given(b: &Bench) -> usize {
         std::fs::read_to_string(&b.prompts).unwrap_or_default().matches("===").count()
+    }
+
+    #[test]
+    fn autonomous_mode_continues_after_a_successful_attempt_up_to_its_limit() {
+        let b = bench();
+        let agent = b.prompts.parent().unwrap().join("agent.sh");
+        std::fs::write(
+            &agent,
+            format!(
+                r#"#!/bin/sh
+for last; do :; done
+printf '%s\n===\n' "$last" >> '{}'
+printf 'changed\n' >> app/autonomous-tick.txt
+echo Done.
+"#,
+                b.prompts.display(),
+            ),
+        )
+        .unwrap();
+        let ws = worked_on(&b);
+        let (ok, checked) = try_checking(&b, &ws, RunOptions { autonomous: true, autonomous_turn_limit: Some(2), max_rounds: 0, ..RunOptions::default() });
+        assert!(ok, "the bounded autonomous run should finish successfully: {checked:?}");
+        assert_eq!(prompts_given(&b), 3, "the initial attempt plus two autonomous continuations");
+        assert_eq!(checked.len(), 3, "each attempt is checked once: {checked:?}");
+        let saved = Workspace::open(&ws.root).unwrap();
+        assert_eq!(saved.manifest.status, Status::Ready);
+        assert!(saved.manifest.note.contains("2 additional turn(s)"), "{}", saved.manifest.note);
+    }
+
+    #[test]
+    fn autonomous_mode_honours_the_no_more_work_reply() {
+        let b = bench();
+        let agent = b.prompts.parent().unwrap().join("agent.sh");
+        std::fs::write(
+            &agent,
+            format!(
+                r#"#!/bin/sh
+for last; do :; done
+printf '%s\n===\n' "$last" >> '{}'
+case "$last" in
+  *"The autonomous session is still running."*) printf '%s\n' '{}' ;;
+  *) echo Done. ;;
+esac
+"#,
+                b.prompts.display(),
+                super::NO_MORE_WORK,
+            ),
+        )
+        .unwrap();
+        let ws = worked_on(&b);
+        let (ok, checked) = try_checking(&b, &ws, RunOptions { autonomous: true, max_rounds: 0, ..RunOptions::default() });
+        assert!(ok, "{checked:?}");
+        assert_eq!(prompts_given(&b), 2, "the stop reply ends the session after one continuation");
+        let saved = Workspace::open(&ws.root).unwrap();
+        assert!(saved.manifest.note.contains("no meaningful safe task remains"), "{}", saved.manifest.note);
     }
 
     fn studied(feed: &[feed::FeedItem]) -> bool {

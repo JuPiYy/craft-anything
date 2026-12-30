@@ -46,6 +46,18 @@ pub struct RebuildArgs {
     /// Refinement rounds after the first build.
     #[arg(long, default_value_t = 2)]
     pub rounds: u32,
+    /// Keep the same builder session choosing safe tasks after each checked attempt, until
+    /// Ctrl-C, a spending/progress guard, or the builder's exact no-more-work reply.
+    #[arg(long)]
+    pub autonomous: bool,
+    /// Stop after this many autonomous continuations after the initial attempt (default: unbounded).
+    #[arg(long, requires = "autonomous")]
+    pub autonomous_turn_limit: Option<u32>,
+    /// Answer routine local-ACP permission requests through the project's approval policy without
+    /// asking (YOLO). Clean room, explicit refusals and consent gates still apply. Direct
+    /// agent-started CLI processes are refused; the environment guard is not a wrapper sandbox.
+    #[arg(long)]
+    pub yolo: bool,
     /// Answer questions with the first choice and refuse approvals, without asking.
     #[arg(long)]
     pub unattended: bool,
@@ -100,8 +112,23 @@ fn ensure_agent(io: &mut Io<'_>, context: &crate::Context, hub: &AiHub, requeste
     Ok(())
 }
 
+/// Refuse these modes in a direct CLI process Craft Anything started for a coding agent.
+/// This is best-effort attribution through `AGENT_ENV`, not a sandbox: a deliberate wrapper can
+/// hide or unset the variable. The host-attributed MCP/agent door is the firm boundary, and the
+/// approval policy's hard refusals apply in every path. `--unattended` is deliberately not part
+/// of this guard: it refuses approvals already.
+fn validate_cli_autonomy(agent: bool, autonomous: bool, yolo: bool) -> Result<(), ToolError> {
+    if agent && (autonomous || yolo) {
+        return Err(ToolError::invalid("A coding agent started by Craft Anything can't enable --autonomous or --yolo itself.")
+            .with_remediation("A person can choose these modes in the app or run this command themselves."));
+    }
+    Ok(())
+}
+
 /// The `rebuild` command: open or make the project, start the run, and print its events until it ends.
 fn run(io: &mut Io<'_>, cli: &Cli, a: &RebuildArgs) -> Result<bool, ToolError> {
+    let agent = std::env::var_os(craft_anything_engine::AGENT_ENV).is_some();
+    validate_cli_autonomy(agent, a.autonomous, a.yolo)?;
     let engine = make_engine_in(&cli.context, None, cli.deep_for_run())?;
     let hub = cli.context.hub(engine.clone());
     // Before the build starts, while no session lock is held (#1225).
@@ -151,7 +178,6 @@ fn run(io: &mut Io<'_>, cli: &Cli, a: &RebuildArgs) -> Result<bool, ToolError> {
             };
             // Generated assets are paid from the person's keys: only the person turns them on, not
             // a coding agent the app started (it runs this CLI with `AGENT_ENV` set).
-            let agent = std::env::var_os(craft_anything_engine::AGENT_ENV).is_some();
             if agent && a.generate_assets {
                 errln!(
                     io,
@@ -179,6 +205,9 @@ fn run(io: &mut Io<'_>, cli: &Cli, a: &RebuildArgs) -> Result<bool, ToolError> {
         shown,
         continuing: a.resume,
         max_rounds: a.rounds,
+        autonomous: a.autonomous,
+        autonomous_turn_limit: a.autonomous_turn_limit,
+        auto_approve: a.yolo,
         good_enough,
         beginner: !cli.json,
         clean_room: Some(engine.session().clean_room()),
@@ -397,5 +426,17 @@ mod tests {
         let Some((_, words)) = rebuild::activity::agent_line(&turn) else { panic!("the log records a turn's end") };
         assert!(out.contains(&rebuild::activity::logged(&words)), "{out:?}");
         assert!(!out.contains("\n\n"), "no blank line after the stderr line: {out:?}");
+    }
+
+    #[test]
+    fn a_direct_agent_started_cli_refuses_autonomy_and_yolo() {
+        assert!(validate_cli_autonomy(false, true, true).is_ok(), "the person running the CLI chooses both modes");
+        for (autonomous, yolo) in [(true, false), (false, true), (true, true)] {
+            let error = validate_cli_autonomy(true, autonomous, yolo).unwrap_err();
+            assert!(error.message.contains("can't enable"), "autonomous={autonomous}, yolo={yolo}: {error:?}");
+        }
+        assert!(validate_cli_autonomy(true, false, false).is_ok(), "--unattended keeps its existing meaning");
+        // A wrapper that deliberately hides AGENT_ENV is outside this best-effort guard; the
+        // host-attributed tool caller and the hard approval policy are the firm boundaries.
     }
 }

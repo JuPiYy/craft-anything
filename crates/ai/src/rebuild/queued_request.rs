@@ -1,6 +1,7 @@
 //! A follow-up waiting for a build slot: the person's words, original request time, copied
 //! attachments and identities of waiting notes it already carries. Restarting uses the current
-//! builder, mode and limits, and never starts a run by itself.
+//! builder, mode, limits and autonomous/YOLO choices, and never starts a run by itself. Those
+//! run-mode choices are deliberately not saved in this record.
 
 use super::{RunOptions, Workspace, notes};
 use craft_anything_engine::versioned;
@@ -184,6 +185,19 @@ mod tests {
         assert_eq!(opts.max_rounds, 2);
         assert_eq!(opts.clean_room, Some(true));
         assert!(opts.carried_notes.is_empty(), "a version-1 request proves no waiting notes were carried");
+    }
+
+    #[test]
+    fn autonomous_and_yolo_choices_are_not_restored_from_the_queue_record() {
+        let (_dir, ws) = project();
+        let opts = RunOptions { autonomous: true, auto_approve: true, ..request("Keep working") };
+        save(&ws, &opts).unwrap();
+        let mut after_restart = RunOptions::default();
+        restore(&ws, &mut after_restart).unwrap();
+        assert!(!after_restart.autonomous && !after_restart.auto_approve, "a restart never reactivates either mode");
+        let mut current_session = RunOptions { autonomous: true, auto_approve: true, ..RunOptions::default() };
+        restore(&ws, &mut current_session).unwrap();
+        assert!(current_session.autonomous && current_session.auto_approve, "the current session's explicit choices are kept");
     }
 
     #[test]

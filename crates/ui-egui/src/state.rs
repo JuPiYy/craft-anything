@@ -46,6 +46,13 @@ pub struct MakeDraft {
     /// The builder may generate pictures and 3D models for this game (saved with the project).
     #[serde(default)]
     pub generate_assets: bool,
+    /// Keep choosing safe tasks until stopped. Session-only: never restored from a saved UI state.
+    /// `None` leaves an attached project's existing session choice unchanged; a new project is off.
+    #[serde(skip)]
+    pub autonomous: Option<bool>,
+    /// Answer routine local-ACP approvals through policy. Session-only and default off.
+    #[serde(skip)]
+    pub yolo: Option<bool>,
     /// The person chose to build without Ghidra (Deep mode with the built-in decompiler) this time.
     #[serde(default)]
     pub skip_ghidra: bool,
@@ -90,6 +97,8 @@ impl Default for MakeDraft {
             found: None,
             builder: None,
             generate_assets: false,
+            autonomous: None,
+            yolo: None,
             skip_ghidra: false,
             look: false,
             mine: false,

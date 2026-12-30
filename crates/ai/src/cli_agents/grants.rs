@@ -146,6 +146,12 @@ const DECLARED: &[Declared] = &[
     // `kimi acp` takes our server in `session/new` and asks with `session/request_permission`;
     // its print mode (`kimi -p`) has neither, so it isn't used. No live run has checked either yet.
     Declared { id: "kimi-code", path: Path::Acp, tool_server: Given::Yes, approvals: Given::Yes, mid_turn_notes: Given::No, shell: ShellLimit::NotByUs },
+    // `vibe-acp` takes our server from the run's `VIBE_MCP_SERVERS` environment (JSON) and asks
+    // with `session/request_permission`; the session's `mcpServers` list stays empty. Per-run
+    // env also disables native tools for question and Clean room modes (verified fail-closed
+    // by local clean-room black-box tests of 3.2.7, loopback provider, no credentials; no
+    // authenticated real-account run yet).
+    Declared { id: "vibe", path: Path::Acp, tool_server: Given::Yes, approvals: Given::Yes, mid_turn_notes: Given::No, shell: ShellLimit::NotByUs },
     // Its headless profile takes a patch overlay that holds the server, but no run has checked
     // that what it wants to do reaches our approval policy.
     Declared {

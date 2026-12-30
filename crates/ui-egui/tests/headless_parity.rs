@@ -55,7 +55,7 @@ const fn a(ui: &'static str, does: &'static str, headless: Headless) -> Action {
 #[rustfmt::skip]
 const ACTIONS: &[Action] = &[
     // ---- Projects: making something --------------------------------------------------------
-    a("start_make",          "start a new project from the Home prompt",       Cli("rebuild <target> <request> --build-with --backend --generate-assets")),
+    a("start_make",          "start a new project from the Home prompt",       Cli("rebuild <target> <request> --build-with --backend --generate-assets --autonomous --autonomous-turn-limit --yolo")),
     a("New project › Work on my project", "edit a project the person already has, in place", Cli("rebuild <target> <request> --project-folder --existing")),
     a("set_backend_enabled", "turn an AI on or off",                           Cli("ai on <name> / ai off <name>")),
     a("remove_backend",      "remove an AI and its key",                       Cli("ai remove <name>")),
@@ -81,6 +81,8 @@ const ACTIONS: &[Action] = &[
     a("ask_about_build",     "a question about the build, answered without building", Tool(&["rebuild_question_ask"])),
     a("set_questions",       "ask me, or let the builder decide its questions", Tool(&["project_questions_set"])),
     a("set_approval",        "what one kind of builder action gets: allow, ask or refuse", Tool(&["project_approvals_set"])),
+    a("Project and Make › Autonomous until stop", "keep choosing safe tasks until stopped", Tool(&["rebuild_start"])),
+    a("Project and Make › YOLO", "answer routine local-ACP approvals through policy (person only)", Cli("rebuild <target> <request> --continue-in --yolo")),
     a("ask_pin",             "pin a build, frozen or light (its size first)",  Tool(&["project_pin_create"])),
     a("refresh_pins",        "the sidebar's pinned builds, and which run",     Tool(&["project_pins_list"])),
     a("open_pin",            "open a pinned build (or another copy)",          Tool(&["project_pin_open"])),

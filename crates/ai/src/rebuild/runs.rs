@@ -35,6 +35,9 @@ pub struct RunSet {
     /// Running and finished runs (a finished one keeps its preview and unsent notes).
     runs: HashMap<PathBuf, RebuildRun>,
     queue: VecDeque<(Workspace, RunOptions)>,
+    /// The modes each running or queued run in this set was actually started with, which can
+    /// differ from the window's choices for its next run (a custom starter may choose others).
+    run_modes: HashMap<PathBuf, (bool, bool)>,
     starter: Starter,
     /// A [`keep_queue_moving`] thread is looking after the queue.
     watched: bool,
@@ -51,7 +54,15 @@ impl std::fmt::Debug for RunSet {
 impl RunSet {
     /// At most `limit` runs work at once (at least one).
     pub fn new(limit: usize) -> RunSet {
-        RunSet { limit: limit.max(1), runs: HashMap::new(), queue: VecDeque::new(), starter: Box::new(RebuildRun::start_prepared), watched: false, held: false }
+        RunSet {
+            limit: limit.max(1),
+            runs: HashMap::new(),
+            queue: VecDeque::new(),
+            run_modes: HashMap::new(),
+            starter: Box::new(RebuildRun::start_prepared),
+            watched: false,
+            held: false,
+        }
     }
 
     /// Start runs another way (a fork's runner, or a test's).
@@ -93,10 +104,12 @@ impl RunSet {
         // choices, rather than writing them back from the caller's older project snapshot.
         ws.reload()?;
         let saved = queued_request::restore(&ws, &mut opts)?;
+        let modes = (opts.autonomous, opts.auto_approve);
         if !self.held && self.active() < self.limit && self.queue.is_empty() {
             let root = ws.root.clone();
             let run = (self.starter)(hub, ws.clone(), opts)?;
             queued_request::finished(&ws, saved.as_ref());
+            self.run_modes.insert(root.clone(), modes);
             self.runs.insert(root, run);
             return Ok(Started::Running);
         }
@@ -105,6 +118,7 @@ impl RunSet {
         builder_backend(&cfg, opts.backend.as_deref().or_else(|| super::project_builder(&cfg, &ws)))?;
         queued_request::save(&ws, &opts)?;
         ws.set_status(Status::Stopped, "Waiting for a build slot.")?;
+        self.run_modes.insert(ws.root.clone(), modes);
         self.queue.push_back((ws, opts));
         Ok(Started::Queued { position: self.queue.len() })
     }
@@ -115,6 +129,10 @@ impl RunSet {
         let mut out: Vec<(PathBuf, RunEvent)> = Vec::new();
         for (root, run) in &mut self.runs {
             out.extend(run.poll().into_iter().map(|e| (root.clone(), e)));
+        }
+        let finished: Vec<PathBuf> = self.runs.iter().filter(|(_, run)| !run.is_running()).map(|(root, _)| root.clone()).collect();
+        for root in finished {
+            self.run_modes.remove(&root);
         }
         while !self.held && self.active() < self.limit {
             let Some((ws, opts)) = self.queue.pop_front() else { break };
@@ -133,6 +151,7 @@ impl RunSet {
                 Err(e) => {
                     let message = e.for_people();
                     let _ = keep.set_status(Status::NeedsYou, message.clone());
+                    self.run_modes.remove(&root);
                     out.push((root, RunEvent::Finished { ok: false, message, paused: false }));
                 }
             }
@@ -157,6 +176,12 @@ impl RunSet {
     /// Its place in the queue (1 starts next).
     pub fn position(&self, root: &Path) -> Option<usize> {
         self.queue.iter().position(|(ws, _)| ws.root == root).map(|i| i + 1)
+    }
+
+    /// The `(autonomous, auto_approve)` modes a running or queued run was actually started with.
+    /// Finished runs return `None`: the window's separate choices then apply to the next run.
+    pub fn modes(&self, root: &Path) -> Option<(bool, bool)> {
+        if self.is_running(root) || self.position(root).is_some() { self.run_modes.get(root).copied() } else { None }
     }
 
     /// The waiting request has not reached its run's feed yet. Display its exact words and
@@ -197,6 +222,7 @@ impl RunSet {
     pub fn stop(&mut self, root: &Path) -> Stopped {
         if let Some(i) = self.queue.iter().position(|(ws, _)| ws.root == root) {
             self.queue.remove(i);
+            self.run_modes.remove(root);
             return Stopped::Unqueued;
         }
         match self.runs.get(root).filter(|r| r.is_running()) {
@@ -214,6 +240,8 @@ impl RunSet {
         for r in self.runs.values() {
             r.stop();
         }
+        // Queued roots are gone; running roots stay until poll collects their Finished event.
+        self.run_modes.retain(|root, _| self.runs.get(root).is_some_and(RebuildRun::is_running));
     }
 }
 
@@ -279,6 +307,28 @@ mod tests {
             seen.lock().unwrap().push((opts.message.clone(), opts.shown.clone(), opts.shown_pictures.clone()));
             start(hub, ws, opts)
         })
+    }
+
+    #[test]
+    fn run_set_reports_the_actual_modes_only_while_a_run_is_busy() {
+        let d = tempfile::tempdir().unwrap();
+        let a = Workspace::create(d.path(), "A", "A game", TargetRef::None).unwrap();
+        let b = Workspace::create(d.path(), "B", "A game", TargetRef::None).unwrap();
+        let hub = hub();
+        let stand_ins = StandIns::new();
+        let mut set = RunSet::new(1).with_starter(stand_ins.starter());
+        set.start(&hub, a.clone(), RunOptions::default()).unwrap();
+        assert_eq!(set.modes(&a.root), Some((false, false)));
+        let opts = RunOptions { autonomous: true, auto_approve: true, ..RunOptions::default() };
+        assert_eq!(set.start(&hub, b.clone(), opts).unwrap(), Started::Queued { position: 1 });
+        assert_eq!(set.modes(&b.root), Some((true, true)), "the queued run keeps its own actual options");
+        assert_eq!(set.stop(&b.root), Stopped::Unqueued);
+        assert_eq!(set.modes(&b.root), None);
+        assert!(!set.run_modes.contains_key(&b.root), "unqueuing drops the saved modes");
+        stand_ins.finish(&a.root);
+        assert_eq!(set.modes(&a.root), None, "a finished run returns to the window's next-run choices");
+        let _ = set.poll(&hub);
+        assert!(!set.run_modes.contains_key(&a.root), "polling a finished run drops its saved modes");
     }
 
     #[test]

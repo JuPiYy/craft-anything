@@ -156,6 +156,17 @@ pub struct RunOptions {
     pub continuing: bool,
     /// Refinement rounds after the first build (each fixes what the last check found).
     pub max_rounds: u32,
+    /// Keep the same builder session working after a successful check. The builder chooses the
+    /// next useful task itself; Pause, the spending limit and the unchanged-turn guard still stop it.
+    /// Each continuation gets a fresh normal refinement allowance; a passed check need not also
+    /// reach `good_enough` similarity before the builder may choose the next task.
+    pub autonomous: bool,
+    /// Bound the autonomous continuations after the initial attempt (`None` means until stopped).
+    /// This is for headless callers and tests; the app leaves it unbounded.
+    pub autonomous_turn_limit: Option<u32>,
+    /// Answer the builder's routine ACP permission requests through the project's approval policy
+    /// without waiting for a person. Explicit refusals, Clean room and consent gates still apply.
+    pub auto_approve: bool,
     /// Stop refining once the build looks at least this alike (percent).
     pub good_enough: f64,
     pub beginner: bool,
@@ -184,6 +195,9 @@ impl Default for RunOptions {
             carried_notes: Vec::new(),
             continuing: false,
             max_rounds: 6,
+            autonomous: false,
+            autonomous_turn_limit: None,
+            auto_approve: false,
             good_enough: 90.0,
             beginner: true,
             kinds: KindRegistry::built_in(),
@@ -261,6 +275,34 @@ struct KeptHistory {
 /// a coding agent's session); one from the other mode isn't carried on, so the run studies again.
 fn is_carrying_on(opts: &RunOptions, history_in_mode: bool) -> bool {
     history_in_mode && (opts.continuing || opts.message.is_none())
+}
+
+/// Whether an autonomous attempt may hand the same builder session another task. Every check in
+/// the round that just ran must say the build works; a broken or unchecked build goes through the
+/// normal error path instead.
+fn autonomous_can_continue(opts: &RunOptions, turns: u32, no_more_work: bool, checks: &[CheckResult]) -> bool {
+    opts.autonomous
+        && !no_more_work
+        && opts.autonomous_turn_limit.is_none_or(|limit| turns < limit)
+        && !checks.is_empty()
+        && checks.iter().all(|check| check.passed)
+}
+
+/// The combinations the first autonomous/YOLO version can honour without silently weakening a
+/// backend's own approval or conversation path.
+fn validate_autonomous_options(opts: &RunOptions, entry: &crate::BackendEntry, extractor_would_run: bool) -> Result<(), ToolError> {
+    if opts.autonomous && (entry.config.kind != BackendKind::AgentCli || extractor_would_run) {
+        return Err(ToolError::invalid("Autonomous mode currently supports coding-agent CLI backends without a separate API builder or extractor.")
+            .with_remediation("Choose a coding-agent CLI backend such as Mistral Vibe without an extractor, or turn off Autonomous until stop."));
+    }
+    if opts.auto_approve
+        && (entry.config.kind != BackendKind::AgentCli || !crate::cli_agents::backend_supports_acp(&entry.config, &entry.options, &opts.adapters))
+    {
+        return Err(ToolError::invalid("YOLO auto-approve currently requires a local ACP coding-agent backend.").with_remediation(
+            "Choose a local ACP backend such as Mistral Vibe, or turn off YOLO. Native CLI and API backends keep their normal approval flow.",
+        ));
+    }
+    Ok(())
 }
 
 /// Whether the project's `capture/` was made in this run's mode. A capture with no recorded mode
@@ -380,6 +422,13 @@ impl RebuildRun {
         // From the same read of the settings as the builder, so a change between two reads can't
         // pair one entry's name with another's settings.
         let extractor_entry = cfg.roles.get(crate::config::role_key(Role::Extractor)).and_then(|n| cfg.get(n)).filter(|b| b.config.enabled).cloned();
+        // Only refuse an extractor that this run would actually use. A configured extractor is
+        // irrelevant in Clean room, after the fresh study, or when this run carries on a capture.
+        let fresh = opts.message.is_none() || !capture_in_mode(&ws, run_deep);
+        let study_first = starts_with_study(&opts, kept_without_api, capture_in_mode(&ws, run_deep));
+        let extractor_would_run =
+            study_first && fresh && !clean_room && extractor_entry.as_ref().is_some_and(|extractor| extractor.config.kind != BackendKind::AgentCli);
+        validate_autonomous_options(&opts, &entry, extractor_would_run)?;
         // Every run works in an engine of its own, in the mode it starts in. The app's session points
         // at one project at a time, so a run working in it beside another would send its files,
         // journal and asset spending to the other's project.
@@ -404,7 +453,6 @@ impl RebuildRun {
         };
         // A chosen extractor (an API backend, e.g. Kimi K3) takes a game's files out after a fresh
         // study; the run only uses it in Deep mode on a game (see Worker::extract).
-        let fresh = opts.message.is_none() || !capture_in_mode(&ws, run_deep);
         let extractor = match extractor_entry {
             Some(e) if fresh && e.config.kind != BackendKind::AgentCli && !clean_room => {
                 crate::fsio::present(std::fs::remove_file(ws.root.join(EXTRACT_TRANSCRIPT)), "Removing the extract transcript file");
@@ -1027,11 +1075,11 @@ impl Worker {
 
     /// Decides an ACP builder's permission requests with the same policy Claude Code's approval
     /// tool uses: allowed, refused, or asked of the person through this project's inbox.
-    fn approver(&self, ws: &Workspace) -> crate::cli_agents::acp::Approver {
+    fn approver(&self, ws: &Workspace, auto_approve: bool) -> crate::cli_agents::acp::Approver {
         let inbox = ws.inbox_dir();
         let (auto_mode, clean_room) = {
             let s = self.engine.session();
-            (s.settings.auto_mode, s.clean_room())
+            (s.settings.auto_mode || auto_approve, s.clean_room())
         };
         let stop = self.stop.clone();
         Arc::new(move |tool: &str, input: &Value| {
@@ -1106,6 +1154,23 @@ impl Worker {
         kept_without_api: KeptHistory,
         opts: &RunOptions,
     ) -> Result<String, ToolError> {
+        self.run_inner(ws, (entry, api), extractor, kept_without_api, opts, None)
+    }
+
+    /// The run loop with an optional scripted conversation for its platform-independent tests.
+    /// Production always takes [`Self::run`], which supplies no conversation and keeps the normal
+    /// backend preflight and construction path.
+    fn run_inner(
+        &mut self,
+        ws: &mut Workspace,
+        builder: (crate::BackendEntry, Option<crate::agent::ApiConversation>),
+        extractor: Option<(String, crate::agent::ApiConversation, Option<Arc<ledger::SpendGate>>)>,
+        kept_without_api: KeptHistory,
+        opts: &RunOptions,
+        scripted: Option<Box<dyn Conversation>>,
+    ) -> Result<String, ToolError> {
+        let (entry, api) = builder;
+        let has_scripted = scripted.is_some();
         let mut progress = BuildProgress::load(&ws.root)?;
         *self.kept_checks.lock().unwrap_or_else(PoisonError::into_inner) = kept_check::KeptChecks::from_saved(&progress, ws);
         let mut progress_available = true;
@@ -1123,7 +1188,7 @@ impl Worker {
         let remote = remote_host.is_some();
         // What the agent's own sign-in check says it is billed to, when it says (R5.3).
         let mut agent_billing = None;
-        if api.is_none() {
+        if api.is_none() && !has_scripted {
             let adapter = opts.adapters.for_backend(&entry.config.model, &entry.options);
             if let Some(host) = remote_host {
                 adapter.check_remote_tool_server(host, &self.stop)?;
@@ -1256,9 +1321,11 @@ impl Worker {
         self.step(ws, Step::Build, Status::Building, "Getting the builder ready…")?;
         // A coding agent that never saved a session starts over, so it needs the brief.
         let has_history = resumable && (api_loop || resumed);
-        let mut agent: Box<dyn Conversation> = match api {
-            Some(a) => Box::new(a),
-            None => crate::cli_agents::builder_conversation(spec, self.approver(ws)),
+        let mut agent: Box<dyn Conversation> = match (api, scripted) {
+            (Some(a), None) => Box::new(a),
+            (None, Some(conversation)) => conversation,
+            (None, None) => crate::cli_agents::builder_conversation_checked(spec, self.approver(ws, opts.auto_approve), opts.auto_approve)?,
+            (Some(_), Some(_)) => return Err(ToolError::internal("a run cannot have both an API and a scripted conversation")),
         };
         // The builder's tool server is started in this run's mode (`--deep` or `--clean-room`).
         let s = self.engine.session();
@@ -1317,6 +1384,10 @@ impl Worker {
             return Err(not_working(ws));
         }
         let mut refinements = 0;
+        let mut autonomous_turns = 0u32;
+        let mut no_more_work = false;
+        let mut autonomous_limit_reached = false;
+        let mut autonomous_prompt_active = false;
         let mut reminded = false;
         // The builder finished and only the check didn't: the build is there to check.
         let mut only_check = carrying_on && !first && opts.message.is_none() && ws.manifest.awaiting_check;
@@ -1338,10 +1409,14 @@ impl Worker {
                 }
                 self.hold_spending_limit(ws)?;
                 self.refresh_agent_cap(ws)?;
-                let doing = match (round, carrying_on) {
-                    (0, false) => "Building the first version…",
-                    (0, true) => "Carrying on with the build…",
-                    _ => "Improving the build…",
+                let doing = if autonomous_prompt_active {
+                    "Choosing the next task…"
+                } else {
+                    match (round, carrying_on) {
+                        (0, false) => "Building the first version…",
+                        (0, true) => "Carrying on with the build…",
+                        _ => "Improving the build…",
+                    }
                 };
                 self.step(ws, Step::Build, Status::Building, doing)?;
                 ws.manifest.awaiting_check = false;
@@ -1387,6 +1462,10 @@ impl Worker {
                 {
                     log::warn!("couldn't record which questions the builder was told: {}", e.message);
                 }
+                if autonomous_prompt_active && reply.trim() == NO_MORE_WORK {
+                    no_more_work = true;
+                }
+                autonomous_prompt_active = false;
                 if !reply.trim().is_empty() {
                     ws.manifest.last_reply = reply.trim().to_string();
                 }
@@ -1421,10 +1500,13 @@ impl Worker {
                     progress.reset();
                     progress.save(&ws.root)?;
                     ws.manifest.not_working_checks = 0;
+                    no_more_work = false;
                     prompt = p;
                     continue;
                 }
-                if !reminded && needs_decompile_reminder(deep, &ws.manifest) {
+                // An explicit autonomous stop is not overridden by a system reminder. The reply's
+                // build still goes through the checks below before the session ends.
+                if !no_more_work && !reminded && needs_decompile_reminder(deep, &ws.manifest) {
                     reminded = true;
                     prompt = DECOMPILE_FIRST.to_string();
                     continue;
@@ -1459,8 +1541,12 @@ impl Worker {
                 progress.reset();
                 progress.save(&ws.root)?;
                 ws.manifest.not_working_checks = 0;
+                no_more_work = false;
                 prompt = p;
                 continue;
+            }
+            if no_more_work {
+                break;
             }
             let kind_checks = kind.checks(ws);
             let not_good = checks.iter().find(|c| !c.good(opts.good_enough) && kinds::can_refine(&kind_checks, c));
@@ -1475,21 +1561,40 @@ impl Worker {
                     }
                 }
             }
-            let Some(check) = not_good else { break };
-            if ws.manifest.not_working_checks >= NOT_WORKING_CHECK_LIMIT {
-                return Err(not_working(ws));
+            if let Some(check) = not_good {
+                if ws.manifest.not_working_checks >= NOT_WORKING_CHECK_LIMIT {
+                    return Err(not_working(ws));
+                }
+                if refinements < opts.max_rounds {
+                    refinements += 1;
+                    // Nothing written yet: a fix for a build that doesn't exist sends the builder looking for one.
+                    // It is asked to write the project and to show its build output (#736).
+                    let refined = if app_is_empty(ws) { NO_PROJECT_PROMPT.to_string() } else { kind.refine(check, sees_pictures) };
+                    prompt = refined + &pictures_reminder(ws, sees_pictures);
+                    if !api_loop {
+                        prompt.push_str(CHECK_BEFORE_REPLYING);
+                    }
+                    continue;
+                }
             }
-            if refinements >= opts.max_rounds {
-                break;
+            // A normal attempt ends when no refinable difference remains or its refinement
+            // allowance is spent. Autonomous mode starts another task only from this point,
+            // never instead of the normal error and unchanged-turn guards above.
+            if autonomous_can_continue(opts, autonomous_turns, no_more_work, &checks) {
+                autonomous_turns += 1;
+                refinements = 0;
+                prompt = autonomous_prompt(kind, api_loop) + &pictures_reminder(ws, sees_pictures);
+                autonomous_prompt_active = true;
+                continue;
             }
-            refinements += 1;
-            // Nothing written yet: a fix for a build that doesn't exist sends the builder looking for one.
-            // It is asked to write the project and to show its build output (#736).
-            let refined = if app_is_empty(ws) { NO_PROJECT_PROMPT.to_string() } else { kind.refine(check, sees_pictures) };
-            prompt = refined + &pictures_reminder(ws, sees_pictures);
-            if !api_loop {
-                prompt.push_str(CHECK_BEFORE_REPLYING);
-            }
+            // Record the reason here, while this round's checks are available. Inferring it later
+            // from the turn count could blame the limit for a round that ran no checks at all.
+            autonomous_limit_reached = opts.autonomous
+                && !no_more_work
+                && !checks.is_empty()
+                && checks.iter().all(|check| check.passed)
+                && opts.autonomous_turn_limit.is_some_and(|limit| autonomous_turns >= limit);
+            break;
         }
         if let Some(url) = self.preview.lock().unwrap_or_else(PoisonError::into_inner).as_ref().map(StaticServer::url) {
             self.emit(RunEvent::Preview(url));
@@ -1511,6 +1616,11 @@ impl Worker {
             0 => {}
             1 => summary.push_str(" 1 question about the original is still open."),
             n => summary.push_str(&format!(" {n} questions about the original are still open.")),
+        }
+        if no_more_work {
+            summary.push_str(" Autonomous session stopped: no meaningful safe task remains.");
+        } else if autonomous_limit_reached {
+            summary.push_str(&format!(" Autonomous session stopped after {autonomous_turns} additional turn(s) at its limit."));
         }
         ws.set_status(Status::Ready, summary.clone())?;
         self.emit(RunEvent::Step { step: Step::Done, text: summary.clone() });

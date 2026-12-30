@@ -158,6 +158,8 @@ pub fn hero(app: &mut CraftApp, ui: &mut Ui, w: f32) {
         ui.add_space(theme::space::LG);
         ui.horizontal(|ui| {
             crate::builders::built_by(app, ui);
+            ui.add_space(theme::space::SM);
+            autonomy_choices(app, ui);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let ready = !app.state.make.request.trim().is_empty()
                     && url_problem(&app.state.make.url).is_none()
@@ -224,6 +226,8 @@ fn mine(app: &mut CraftApp, ui: &mut Ui, w: f32) {
         ui.add_space(theme::space::LG);
         ui.horizontal(|ui| {
             crate::builders::built_by(app, ui);
+            ui.add_space(theme::space::SM);
+            autonomy_choices(app, ui);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let said = !app.state.make.request.trim().is_empty();
                 let ready = folder.is_some() && said && app.creating.is_none();
@@ -276,6 +280,13 @@ fn request_box(app: &mut CraftApp, ui: &mut Ui, hint: &str, attach: Option<&str>
         app.paste_pictures(false);
     }
     out.send
+}
+
+/// The run modes for a new draft, or directly for an attached project's existing session state.
+fn autonomy_choices(app: &mut CraftApp, ui: &mut Ui) {
+    let attached =
+        app.state.make.folder.as_deref().filter(|folder| craft_anything_ai::rebuild::project::has_project(folder)).map(|folder| folder.to_path_buf());
+    crate::project::autonomy_launcher(app, ui, attached.as_deref());
 }
 
 /// For a game: the engine it's built with, and whether the builder may generate its assets.

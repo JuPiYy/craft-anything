@@ -73,6 +73,33 @@ fn delivery_notice(notice: feed::DeliveryNotice<'_>) -> String {
 
 // ---- controller -------------------------------------------------------------------------------
 
+/// The attached-project choice and session-only modes handed from Make to a created project.
+pub(crate) struct RunHandoff {
+    attached: bool,
+    autonomous: Option<bool>,
+    yolo: Option<bool>,
+}
+
+impl RunHandoff {
+    pub(crate) fn new(attached: bool, autonomous: Option<bool>, yolo: Option<bool>) -> Self {
+        Self { attached, autonomous, yolo }
+    }
+}
+
+/// Apply a Make choice to a project's session-only modes. `None` means the Make controls were not
+/// touched, so an attached project keeps the choice it already had in this window.
+fn set_session_mode(modes: &mut std::collections::HashSet<PathBuf>, root: &Path, enabled: Option<bool>) {
+    match enabled {
+        Some(true) => {
+            modes.insert(root.to_path_buf());
+        }
+        Some(false) => {
+            modes.remove(root);
+        }
+        None => {}
+    }
+}
+
 impl CraftApp {
     /// Read the project list from disk. A write this app started to the open project is waited
     /// out first, so the list can't show the file from before it.
@@ -171,6 +198,7 @@ impl CraftApp {
         let name = own.map_or_else(|| suggest_name(&request, &target), |n| n.to_string_lossy().into_owned());
         let (projects_dir, budget, generate) = (self.settings.projects_dir(), self.settings.assets.budget(), game && draft.generate_assets);
         let build_budget = self.settings.build.spending_limit();
+        let (autonomous, yolo) = (draft.autonomous, draft.yolo);
         // The folder, its records and copies of the pictures are written on a worker (a slow or
         // network drive must not freeze the window); `created` starts the build.
         self.creating = Some(self.jobs.spawn(tr("Create the project"), false, move |_| {
@@ -194,12 +222,21 @@ impl CraftApp {
             let ws = created.map_err(|e| e.for_people())?;
             let pictures = ws.add_references(&draft.pictures).err().map(|e| e.message);
             let feed = if attached { feed::for_display_with(&ws, delivery_notice) } else { Vec::new() };
-            Ok(Done::Created { ws: Box::new(ws), request, backend, pictures, attached, feed })
+            Ok(Done::Created { ws: Box::new(ws), request, backend, pictures, attached, feed, autonomous, yolo })
         }));
     }
 
     /// A project from [`Self::start_make`] was made: its build starts.
-    pub(crate) fn created(&mut self, ws: Workspace, request: String, backend: String, pictures: Option<String>, attached: bool, saved_feed: Vec<FeedItem>) {
+    pub(crate) fn created(
+        &mut self,
+        ws: Workspace,
+        request: String,
+        backend: String,
+        pictures: Option<String>,
+        saved_feed: Vec<FeedItem>,
+        handoff: RunHandoff,
+    ) {
+        let RunHandoff { attached, autonomous, yolo } = handoff;
         self.conversation_jobs.reading = None;
         if let Some(e) = pictures {
             self.toast(format!("{} {}", tr("Couldn't add the pictures:"), e), true);
@@ -217,6 +254,10 @@ impl CraftApp {
             self.start_run(ws, Some(backend), message, None, Vec::new());
             return;
         }
+        // Only a run that can actually start adopts Make's choices. A deferred or attached start
+        // must not flip the modes displayed for a run already in progress.
+        set_session_mode(&mut self.autonomous, &root, autonomous);
+        set_session_mode(&mut self.yolo, &root, yolo);
         // An attached project uses the builder it saved; a new one uses the one Make was started with.
         let backend = if attached {
             let Some(saved) = self.builder_backend(ws.manifest.builder.as_deref()) else { return self.need_builder(false) };
@@ -241,7 +282,7 @@ impl CraftApp {
         }
     }
 
-    fn run_options(&self, backend: Option<String>, message: Option<String>, shown: Option<String>, pictures: Vec<PathBuf>) -> RunOptions {
+    fn run_options(&self, ws: &Workspace, backend: Option<String>, message: Option<String>, shown: Option<String>, pictures: Vec<PathBuf>) -> RunOptions {
         let build = &self.settings.build;
         // Each event repaints the window, so a build needs no timer to show its progress.
         let wake = self.jobs.repaint_ctx().cloned().map_or_else(Default::default, |ctx| rebuild::Wake::new(move || ctx.request_repaint()));
@@ -254,6 +295,9 @@ impl CraftApp {
             beginner: self.beginner(),
             kinds: self.kinds.clone(),
             max_rounds: build.max_rounds,
+            autonomous: self.autonomous.contains(&ws.root),
+            autonomous_turn_limit: None,
+            auto_approve: self.yolo.contains(&ws.root),
             good_enough: build.good_enough,
             clean_room: Some(!self.settings.deep_mode),
             ..RunOptions::default()
@@ -294,7 +338,7 @@ impl CraftApp {
     /// `shown`: the person's message as the feed shows it (already in the app's feed), and the
     /// pictures attached to it (their copies in the project).
     fn start_run(&mut self, ws: Workspace, backend: Option<String>, message: Option<String>, shown: Option<String>, pictures: Vec<PathBuf>) {
-        let opts = self.run_options(backend, message, shown, pictures);
+        let opts = self.run_options(&ws, backend, message, shown, pictures);
         self.start_run_with(ws, opts);
     }
 
@@ -435,7 +479,7 @@ impl CraftApp {
         let Some(ws) = self.workspace.clone() else { return };
         let Some(backend) = self.builder_backend(ws.manifest.builder.as_deref()) else { return self.need_builder(false) };
         let ws = Workspace::open(&ws.root).unwrap_or(ws);
-        let opts = RunOptions { continuing: true, ..self.run_options(Some(backend), None, None, Vec::new()) };
+        let opts = RunOptions { continuing: true, ..self.run_options(&ws, Some(backend), None, None, Vec::new()) };
         self.start_run_with(ws, opts);
     }
 
@@ -805,7 +849,7 @@ impl CraftApp {
                 // Another project's notes start its next run in the background.
                 let Ok(ws) = Workspace::open(&root) else { continue };
                 let Some(backend) = self.builder_backend(ws.manifest.builder.as_deref()) else { continue };
-                let opts = RunOptions { carried_notes, ..self.run_options(Some(backend), Some(message), Some(shown), pictures) };
+                let opts = RunOptions { carried_notes, ..self.run_options(&ws, Some(backend), Some(message), Some(shown), pictures) };
                 if let Err(e) = self.launch(ws, opts) {
                     self.toast(e.message, true);
                 }
@@ -2793,7 +2837,7 @@ fn composer(app: &mut CraftApp, ui: &mut Ui, width: f32, t: &Tokens, last_waitin
     if !running && let Some(root) = &open_root {
         app.pausing.remove(root);
     }
-    let pausing = running && open_root.is_some_and(|r| app.pausing.contains(&r));
+    let pausing = running && open_root.as_ref().is_some_and(|r| app.pausing.contains(r));
     let hint = if app.state.just_ask {
         cannot_answer(app).unwrap_or_else(|| tr("Ask about the build, e.g. \"where are the latest files?\" Nothing changes and no build starts."))
     } else if running {
@@ -2919,6 +2963,141 @@ fn cannot_answer(app: &CraftApp) -> Option<String> {
     ))
 }
 
+/// The modes shown for a project: its actual running/queued options, or its next-run choices.
+/// Make's draft is used when no project root exists yet.
+fn displayed_run_modes(app: &CraftApp, root: Option<&Path>) -> (bool, bool) {
+    match root {
+        Some(root) => app.runs.modes(root).unwrap_or_else(|| (app.autonomous.contains(root), app.yolo.contains(root))),
+        None => (app.state.make.autonomous.unwrap_or(false), app.state.make.yolo.unwrap_or(false)),
+    }
+}
+
+/// The two independent, session-only run modes. `root` is a project; `None` edits Make's draft.
+/// They are disabled while that project runs or waits in the queue, because RunOptions are fixed
+/// when its run starts. Make's draft is locked while a start waits for roles, pictures, an engine
+/// or Ghidra, and once its creation worker has the request.
+pub(crate) fn autonomy_controls(app: &mut CraftApp, ui: &mut Ui, root: Option<&Path>) {
+    // A run in this RunSet may have different options from the next-run choices (a custom starter
+    // may choose others). While it is busy, show its actual modes. Runs in other processes are not
+    // visible here; the HashSets below are only this window's choices for the next run.
+    let actual = root.and_then(|root| app.runs.modes(root));
+    let running = root.is_some_and(|root| app.runs.is_running(root));
+    let queued = actual.is_some() && !running;
+    let make_waiting = app.creating.is_some()
+        || app.roles_saving()
+        || app.start_after_roles.is_some()
+        || app.start_after_pictures.is_some()
+        || app.ghidra.start_after.is_some()
+        || app.engine_flow.start_after;
+    let busy = running || root.is_some_and(|root| app.runs.position(root).is_some()) || actual.is_some() || (root.is_none() && make_waiting);
+    let (mut autonomous, mut yolo) = displayed_run_modes(app, root);
+    let (autonomous_label, yolo_label) = (tr("Autonomous until stop"), tr("YOLO"));
+    let mut changed = (false, false);
+    ui.add_space(theme::space::XS);
+    ui.add_enabled_ui(!busy, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            let response = ui.checkbox(&mut autonomous, &autonomous_label);
+            changed.0 = response.changed();
+            response.on_hover_text(tr(
+                "After each checked task, the builder chooses another safe task itself. Pause, spending limits and the no-progress guard still stop it. Unsupported backends are refused at Start.",
+            ));
+            let response = ui.checkbox(&mut yolo, &yolo_label);
+            changed.1 = response.changed();
+            response.on_hover_text(tr(
+                "Answer routine local-ACP permission requests through the project's approval policy without waiting. Clean room, explicit refusals, publishing and consent gates still apply. Requires a local ACP backend such as Mistral Vibe.",
+            ));
+        });
+    });
+    if changed.0 {
+        match root {
+            Some(root) => set_session_mode(&mut app.autonomous, root, Some(autonomous)),
+            None => app.state.make.autonomous = Some(autonomous),
+        }
+    }
+    if changed.1 {
+        match root {
+            Some(root) => set_session_mode(&mut app.yolo, root, Some(yolo)),
+            None => app.state.make.yolo = Some(yolo),
+        }
+    }
+    // The meaning and the remaining gates are visible text, not hover-only help: keyboard and
+    // screen-reader users get the same warning before they enable either mode.
+    let t = Tokens::get(ui.ctx());
+    let explanation = tr(
+        "Autonomous picks the next safe task after checks. YOLO answers routine local-ACP approvals. Clean room, refusals (including publishing) and consent gates still apply.",
+    );
+    ui.add(egui::Label::new(RichText::new(explanation).color(t.text).size(theme::SMALL)).wrap());
+    let modes = [(autonomous, autonomous_label), (yolo, yolo_label)].into_iter().filter_map(|(on, label)| on.then_some(label)).collect::<Vec<_>>().join(" + ");
+    let status = if modes.is_empty() {
+        None
+    } else if running {
+        Some(trf("Active in this run: {modes}. Pause stops the run.", &[("modes", &modes)]))
+    } else if queued {
+        Some(trf("Queued with: {modes}.", &[("modes", &modes)]))
+    } else {
+        Some(trf("Applies to the next build: {modes}.", &[("modes", &modes)]))
+    };
+    if let Some(status) = status {
+        let response = ui.label(RichText::new(status).color(t.text_dim).size(theme::SMALL));
+        response.ctx.accesskit_node_builder(response.id, |node| node.set_live(egui::accesskit::Live::Polite));
+    }
+}
+
+fn run_mode_label(count: usize) -> String {
+    if count == 0 { tr("Run modes") } else { trf("Run modes ({count})", &[("count", &count.to_string())]) }
+}
+
+/// A compact launcher that keeps the mode controls out of the composer's measured height. The
+/// popup holds the same accessible controls and explanation; its label also shows how many are on.
+pub(crate) fn autonomy_launcher(app: &mut CraftApp, ui: &mut Ui, root: Option<&Path>) {
+    let (autonomous, yolo) = displayed_run_modes(app, root);
+    let count = usize::from(autonomous) + usize::from(yolo);
+    let button = widgets::link_text(ui, RichText::new(run_mode_label(count)).size(theme::SMALL))
+        .on_hover_text(tr("Choose whether the builder keeps working and how routine approvals are answered."));
+    let state = if count == 0 {
+        tr("Both run modes are off.")
+    } else if root.is_some_and(|root| app.runs.is_running(root)) {
+        tr("Active in this run; Pause stops it.")
+    } else if root.is_some_and(|root| app.runs.position(root).is_some()) {
+        tr("Queued with these modes.")
+    } else {
+        tr("Applies to the next build.")
+    };
+    // The compact row cannot hold the whole explanation. Its accessible description carries the
+    // same gates and actual/next-run state, and the polite live name announces a changed count.
+    let description = format!(
+        "{} {}",
+        tr(
+            "Open the run mode choices. Autonomous picks the next safe task after checks. YOLO answers routine local-ACP approvals. Clean room, refusals (including publishing) and consent gates still apply."
+        ),
+        state
+    );
+    button.ctx.accesskit_node_builder(button.id, |node| {
+        node.set_description(description);
+        node.set_live(egui::accesskit::Live::Polite);
+    });
+    // A screen change must not retarget an open popup from Make to a project or between projects.
+    let popup = egui::Popup::from_toggle_button_response(&button).id(egui::Id::unique(("run-modes", root)));
+    popup.close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+        ui.set_min_width(300.0);
+        ui.set_max_width(420.0);
+        autonomy_controls(app, ui, root);
+    });
+}
+
+/// The links and sending mode at the start of the project composer's bottom row.
+fn composer_run_controls(app: &mut CraftApp, ui: &mut Ui, root: &Path, sending: &[&str; 2]) {
+    // The approvals menu starts the row, at the end away from Send: under Send, a click a little
+    // low opened it instead of sending (#2435).
+    crate::approvals::menu(app, ui, root);
+    ui.add_space(theme::space::SM);
+    autonomy_launcher(app, ui, Some(root));
+    ui.add_space(theme::space::SM);
+    if let Some(i) = widgets::segmented(ui, sending, usize::from(app.state.just_ask), theme::ControlSize::Small) {
+        app.state.just_ask = i == 1;
+    }
+}
+
 /// Under the prompt box: what sending does (ask for a change, or just ask about the build), and
 /// whether the builder's questions come to the person or it decides by itself, for this project
 /// (`project_questions_set`; it applies from its next question).
@@ -2930,15 +3109,21 @@ fn questions_switch(app: &mut CraftApp, ui: &mut Ui) {
     ui.add_space(theme::space::XS);
     let (sending, asking) = (["Change it", "Just ask"], ["Ask me", "Decide yourself"]);
     let title = widgets::label_galley(ui, &tr(QUESTIONS_TITLE), theme::SMALL, t.text_dim).size().x;
-    // The approvals menu's link, the space after it and one more item gap.
+    // The approvals and run-mode links, the spaces after them and one more item gap. Reserve the
+    // active label's width too, so turning a mode on doesn't move the row on the next frame.
     let approvals = widgets::label_galley(ui, &tr("Approvals"), theme::BODY, t.text).size().x + theme::space::SM;
+    let run_modes =
+        (0..=2).map(|count| widgets::label_galley(ui, &run_mode_label(count), theme::SMALL, t.text).size().x).fold(0.0_f32, f32::max) + theme::space::SM;
     // Room for the gaps and for enough of the hint to read: squeezed to nothing it sat on the title.
-    let gaps = ui.spacing().item_spacing.x * 4.0 + theme::space::XXL;
-    let title = title + approvals;
+    let gaps = ui.spacing().item_spacing.x * 5.0 + theme::space::XXL;
+    let title = title + approvals + run_modes;
     // Side by side when both switches fit, else one under the other (a longer language, a narrow window).
     let fits =
         widgets::segmented_width(ui, &sending, theme::ControlSize::Small) + widgets::segmented_width(ui, &asking, theme::ControlSize::Small) + title + gaps
             <= ui.available_width();
+    // Only this leading group needs the exceptional wrapped layout at very high zoom. Keeping the
+    // usual two-row layout whenever it fits preserves the composer's established height.
+    let leading_fits = approvals + run_modes + widgets::segmented_width(ui, &sending, theme::ControlSize::Small) <= ui.available_width();
     // Shown whole, never cut short ("or start with /b…" names no command): beside the switches
     // when it fits, else on a line of its own under them.
     let hint = RichText::new(tr("or start with /btw to just ask")).color(t.text_faint).size(theme::SMALL);
@@ -2951,24 +3136,24 @@ fn questions_switch(app: &mut CraftApp, ui: &mut Ui) {
         }
     };
     let right = egui::Layout::right_to_left(egui::Align::Center);
-    ui.horizontal(|ui| {
-        // The approvals menu starts the row, at the end away from Send: under Send, a click a
-        // little low opened it instead of sending (#2435).
-        crate::approvals::menu(app, ui, &root);
-        ui.add_space(theme::space::SM);
-        // What sending does: ask for a change, or just ask about the build.
-        if let Some(i) = widgets::segmented(ui, &sending, usize::from(app.state.just_ask), theme::ControlSize::Small) {
-            app.state.just_ask = i == 1;
-        }
-        if fits {
-            ui.with_layout(right, |ui| {
-                questions_controls(app, ui, now, &root, &t);
-                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| beside(ui));
-            });
-        } else {
-            beside(ui);
-        }
-    });
+    if leading_fits {
+        // The established layout: a plain row keeps the hint's available-width measurement exact.
+        ui.horizontal(|ui| {
+            composer_run_controls(app, ui, &root, &sending);
+            if fits {
+                ui.with_layout(right, |ui| {
+                    questions_controls(app, ui, now, &root, &t);
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| beside(ui));
+                });
+            } else {
+                beside(ui);
+            }
+        });
+    } else {
+        // At 200% even the leading group needs two lines. Keep the hint out of this wrapped row:
+        // its available-width check there could paint it over the sending segment.
+        ui.horizontal_wrapped(|ui| composer_run_controls(app, ui, &root, &sending));
+    }
     if !fits {
         ui.add_space(theme::space::XS);
         ui.horizontal(|ui| ui.with_layout(right, |ui| questions_controls(app, ui, now, &root, &t)));
@@ -3224,7 +3409,7 @@ impl CraftApp {
         let Some(ws) = self.workspace.clone() else { return };
         let ws = Workspace::open(&ws.root).unwrap_or(ws);
         let Some(backend) = self.builder_backend(ws.manifest.builder.as_deref()) else { return self.need_builder(false) };
-        let opts = RunOptions { carried_notes, ..self.run_options(Some(backend), message, shown, pictures) };
+        let opts = RunOptions { carried_notes, ..self.run_options(&ws, Some(backend), message, shown, pictures) };
         self.start_run_with(ws, opts);
     }
 }
@@ -3537,7 +3722,7 @@ mod tests {
                 }
                 starter(hub, ws, opts)
             }));
-            app.created(ws.clone(), "Add search".into(), "Agent".into(), None, true, feed::for_display(&ws));
+            app.created(ws.clone(), "Add search".into(), "Agent".into(), None, feed::for_display(&ws), RunHandoff::new(true, None, None));
             let old_job = app.conversation_jobs.reading.as_ref().unwrap().job.unwrap();
             let old_read = wait_for_job(&mut app, old_job);
             // Exercise the locale-refresh route without changing the process-wide catalog
@@ -3880,7 +4065,7 @@ mod tests {
                 let other = Workspace::create(d.path(), "Beta", "Make Beta", TargetRef::None).unwrap();
                 app.runs.start(&app.hub, other, RunOptions::default()).unwrap();
             }
-            app.created(ws.clone(), "Add search".into(), "Agent".into(), None, true, stale);
+            app.created(ws.clone(), "Add search".into(), "Agent".into(), None, stale, RunHandoff::new(true, None, None));
             settle_conversation(&mut app);
             assert!(
                 app.state.feed.iter().any(|item| matches!(item, FeedItem::Ask { request, answer: Some(answer), .. }
@@ -5087,6 +5272,164 @@ mod tests {
         assert_eq!(check_title(&CheckResult::new(CheckResult::BUILD, 4, true, "n")), "Check 4");
     }
 
+    #[test]
+    fn run_modes_are_default_off_and_per_project() {
+        let d = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(d.path(), "One", "A notes app", TargetRef::None).unwrap();
+        let other = Workspace::create(d.path(), "Two", "A timer app", TargetRef::None).unwrap();
+        let app = crate::demo::app(crate::demo::engine(craft_anything_engine::Mode::Beginner, true));
+        let opts = app.run_options(&ws, None, None, None, Vec::new());
+        assert!(!opts.autonomous && !opts.auto_approve && opts.autonomous_turn_limit.is_none(), "both modes start off and unbounded only when enabled");
+        let mut app = app;
+        app.autonomous.insert(ws.root.clone());
+        app.yolo.insert(ws.root.clone());
+        let opts = app.run_options(&ws, None, None, None, Vec::new());
+        assert!(opts.autonomous && opts.auto_approve && opts.autonomous_turn_limit.is_none(), "the app leaves an enabled autonomous session unbounded");
+        let other = app.run_options(&other, None, None, None, Vec::new());
+        assert!(!other.autonomous && !other.auto_approve, "another project keeps its own default-off choices");
+    }
+
+    #[test]
+    fn created_project_carries_make_run_modes_into_its_session() {
+        let d = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(d.path(), "Notes", "A notes app", TargetRef::None).unwrap();
+        let root = ws.root.clone();
+        let mut app = crate::demo::app(crate::demo::engine(craft_anything_engine::Mode::Beginner, true));
+        app.created(ws, "A notes app".into(), "test-backend".into(), None, Vec::new(), RunHandoff::new(false, Some(true), Some(true)));
+        assert!(app.autonomous.contains(&root) && app.yolo.contains(&root), "Make's choices reach the new project's root");
+        set_session_mode(&mut app.autonomous, &root, None);
+        assert!(app.autonomous.contains(&root), "an untouched Make draft preserves an attached project's choice");
+        set_session_mode(&mut app.yolo, &root, Some(false));
+        assert!(!app.yolo.contains(&root), "an explicit off choice removes it");
+    }
+
+    #[test]
+    fn run_mode_controls_show_the_actual_run_not_only_the_next_choice() {
+        use egui_kittest::kittest::{NodeT, Queryable};
+        let d = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(d.path(), "Notes", "A notes app", TargetRef::None).unwrap();
+        let root = ws.root.clone();
+        let runs = rebuild::StandIns::new();
+        let mut app = app_with_runs(&runs);
+        app.workspace = Some(ws.clone());
+        app.runs.start(&app.hub, ws, RunOptions { autonomous: true, auto_approve: true, ..RunOptions::default() }).unwrap();
+        assert!(app.autonomous.is_empty() && app.yolo.is_empty(), "the next-run choices stay independent");
+        let shown_root = root.clone();
+        let mut h = egui_kittest::Harness::builder()
+            .with_size(egui::vec2(720.0, 300.0))
+            .build_ui_state(move |ui, app: &mut CraftApp| autonomy_controls(app, ui, Some(&shown_root)), app);
+        h.run_steps(2);
+        assert!(h.get_by_label("YOLO").accesskit_node().is_disabled());
+        h.get_by_label("Active in this run: Autonomous until stop + YOLO. Pause stops the run.");
+        runs.finish(&root);
+        h.run_steps(2);
+        assert_eq!(h.state().runs.modes(&root), None, "the finished run no longer supplies the display modes");
+        assert!(h.state().autonomous.is_empty() && h.state().yolo.is_empty(), "the next-run choices are still off");
+    }
+
+    #[test]
+    fn an_attached_make_start_does_not_flip_a_busy_projects_modes() {
+        let d = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(d.path(), "Notes", "A notes app", TargetRef::None).unwrap();
+        let root = ws.root.clone();
+        let runs = rebuild::StandIns::new();
+        let mut app = app_with_runs(&runs);
+        app.workspace = Some(ws.clone());
+        app.autonomous.insert(root.clone());
+        app.yolo.insert(root.clone());
+        app.runs.start(&app.hub, ws.clone(), RunOptions::default()).unwrap();
+        app.created(ws, "Add search".into(), "Agent".into(), None, Vec::new(), RunHandoff::new(true, Some(false), Some(false)));
+        assert!(app.autonomous.contains(&root) && app.yolo.contains(&root), "the busy run's display and next choices are not rewritten");
+        app.runs.stop_all();
+    }
+
+    #[test]
+    fn a_deferred_make_start_drops_a_stale_mode_snapshot() {
+        let mut app = crate::demo::app(crate::demo::engine(craft_anything_engine::Mode::Beginner, true));
+        app.start_after_roles = Some(MakeDraft { request: "Build it".into(), autonomous: Some(false), yolo: Some(true), ..MakeDraft::default() });
+        app.state.make.yolo = Some(false);
+        app.roles_saved_next();
+        assert!(app.start_after_roles.is_none(), "the old YOLO snapshot is not started");
+        assert!(!app.runs.any_busy());
+        assert!(app.state.toasts.iter().any(|(text, _)| text.contains("run modes changed")), "the cancelled Start is explained");
+    }
+
+    #[test]
+    fn run_mode_controls_are_keyboard_accessible_and_announce_state() {
+        use egui_kittest::kittest::{NodeT, Queryable};
+        let d = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(d.path(), "Notes", "A notes app", TargetRef::None).unwrap();
+        let root = ws.root.clone();
+        let mut app = crate::demo::app(crate::demo::engine(craft_anything_engine::Mode::Beginner, true));
+        app.workspace = Some(ws);
+        let mut h = egui_kittest::Harness::builder()
+            .with_size(egui::vec2(720.0, 240.0))
+            .build_ui_state(move |ui, app: &mut CraftApp| autonomy_controls(app, ui, Some(&root)), app);
+        h.run_steps(2);
+        assert!(h.state().autonomous.is_empty() && h.state().yolo.is_empty(), "the controls start off");
+        assert_eq!(h.get_by_label("YOLO").accesskit_node().role(), egui::accesskit::Role::CheckBox);
+        h.get_by_label("Autonomous picks the next safe task after checks. YOLO answers routine local-ACP approvals. Clean room, refusals (including publishing) and consent gates still apply.");
+        h.get_by_label("Autonomous until stop").click();
+        h.run_steps(2);
+        h.get_by_label("YOLO").focus();
+        h.run_steps(1);
+        h.key_press(egui::Key::Space);
+        h.run_steps(2);
+        let root = h.state().workspace.as_ref().unwrap().root.clone();
+        assert!(h.state().autonomous.contains(&root), "the mouse turns Autonomous on");
+        assert!(h.state().yolo.contains(&root), "Space turns YOLO on without a mouse");
+        let status = h.get_by_label("Applies to the next build: Autonomous until stop + YOLO.");
+        assert_eq!(status.accesskit_node().live(), egui::accesskit::Live::Polite, "the visible active state is announced");
+    }
+
+    #[test]
+    fn make_run_mode_controls_stay_in_the_draft_until_creation() {
+        use egui_kittest::kittest::Queryable;
+        let app = crate::demo::app(crate::demo::engine(craft_anything_engine::Mode::Beginner, true));
+        let mut h = egui_kittest::Harness::builder()
+            .with_size(egui::vec2(720.0, 240.0))
+            .build_ui_state(move |ui, app: &mut CraftApp| autonomy_controls(app, ui, None), app);
+        h.run_steps(2);
+        h.get_by_label("YOLO").click();
+        h.run_steps(2);
+        assert_eq!(h.state().state.make.yolo, Some(true));
+        assert!(h.state().yolo.is_empty(), "no project root exists to change yet");
+    }
+
+    #[test]
+    fn run_mode_launcher_opens_from_the_keyboard_and_shows_the_active_count() {
+        use egui_kittest::kittest::Queryable;
+        let d = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(d.path(), "Notes", "A notes app", TargetRef::None).unwrap();
+        let root = ws.root.clone();
+        let shown_root = root.clone();
+        let mut app = crate::demo::app(crate::demo::engine(craft_anything_engine::Mode::Beginner, true));
+        app.workspace = Some(ws);
+        let mut h = egui_kittest::Harness::builder()
+            .with_size(egui::vec2(720.0, 320.0))
+            .build_ui_state(move |ui, app: &mut CraftApp| autonomy_launcher(app, ui, Some(&shown_root)), app);
+        h.run_steps(2);
+        h.get_by_label("Run modes").focus();
+        h.run_steps(1);
+        h.key_press(egui::Key::Enter);
+        h.run_steps(2);
+        let popup = egui::Id::unique(("run-modes", Some(root.as_path())));
+        assert!(egui::Popup::is_id_open(&h.ctx, popup), "Enter opens the mode dialog");
+        h.key_press(egui::Key::Tab);
+        h.run_steps(2);
+        assert!(h.get_by_label("Autonomous until stop").is_focused(), "Tab moves focus from the launcher into the popup");
+        h.key_press(egui::Key::Tab);
+        h.run_steps(2);
+        assert!(h.get_by_label("YOLO").is_focused(), "Tab reaches the second mode");
+        h.key_press(egui::Key::Space);
+        h.run_steps(2);
+        h.get_by_label("Run modes (1)");
+        assert!(h.state().yolo.contains(&root), "Space turns YOLO on without a mouse");
+        h.key_press(egui::Key::Escape);
+        h.run_steps(2);
+        assert!(!egui::Popup::is_id_open(&h.ctx, popup), "Escape dismisses the popup");
+    }
+
     /// #966: a newly created project appears in app.projects immediately so the sidebar lists it.
     #[test]
     fn created_project_appears_in_projects_list_immediately() {
@@ -5094,7 +5437,7 @@ mod tests {
         let ws = Workspace::create(d.path(), "Notes", "A notes app", TargetRef::None).unwrap();
         let mut app = crate::demo::app(crate::demo::engine(craft_anything_engine::Mode::Beginner, true));
         assert!(app.projects.is_empty());
-        app.created(ws.clone(), "A notes app".into(), "test-backend".into(), None, false, Vec::new());
+        app.created(ws.clone(), "A notes app".into(), "test-backend".into(), None, Vec::new(), RunHandoff::new(false, None, None));
         assert!(!app.projects.is_empty(), "project is added to app.projects immediately");
         assert_eq!(app.projects[0].root, ws.root);
     }
@@ -5145,7 +5488,7 @@ mod tests {
         cfg.upsert(BackendEntry { config: local, options: Default::default() });
         app.hub.save_config(&cfg).unwrap();
         // "Off" isn't a backend: the attached project must use the builder it saved instead.
-        app.created(ws.clone(), "add a jump".into(), "Off".into(), None, true, feed::for_display(&ws));
+        app.created(ws.clone(), "add a jump".into(), "Off".into(), None, feed::for_display(&ws), RunHandoff::new(true, None, None));
         assert!(app.state.feed.iter().any(|i| matches!(i, FeedItem::User(u) if u.text() == "earlier message")), "the saved feed is kept: {:?}", app.state.feed);
         assert!(app.state.feed.iter().any(|i| matches!(i, FeedItem::User(u) if u.text() == "add a jump")), "the new request is appended: {:?}", app.state.feed);
         let saved_feed = craft_anything_ai::rebuild::feed::load(&ws);

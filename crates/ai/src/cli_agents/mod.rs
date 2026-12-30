@@ -19,7 +19,7 @@ pub mod unfinished;
 pub(crate) use shared::SharedConversation;
 
 pub use acp::AcpConversation;
-pub use adapters::{AgentAdapter, AgentAdapters, ArgsCx};
+pub use adapters::{AgentAdapter, AgentAdapters, ArgsCx, SessionModeGuard};
 
 use crate::config::BackendOptions;
 use crate::model::Stop;
@@ -57,6 +57,7 @@ pub const KNOWN: &[(&str, &str, &str)] = &[
     ("dsh", "dsh", "DeepSeek Harness"),
     ("devin", "devin", "Devin"),
     ("kimi-code", "kimi", "Kimi Code CLI"),
+    ("vibe", "vibe-acp", "Mistral Vibe"),
     ("zcode", "zcode", "ZCode"),
 ];
 
@@ -527,6 +528,16 @@ fn selected_acp_args(adapter: &dyn AgentAdapter, agent: &str, options: &BackendO
         return None;
     }
     acp::acp_args(agent).filter(|_| options.acp.unwrap_or_else(|| adapter.requires_acp()))
+}
+
+/// Whether a backend has the local ACP permission channel used by a builder run. This mirrors
+/// [`acp_for`]'s adapter, transport and program resolution so YOLO validation cannot approve a
+/// route that execution would silently fall back from ACP to the native CLI runner. Sign-in and
+/// tool checks still run in the normal preflight.
+pub fn backend_supports_acp(config: &BackendConfig, options: &BackendOptions, adapters: &AgentAdapters) -> bool {
+    let local = config.ssh_host.as_deref().is_none_or(|host| host.trim().is_empty());
+    let adapter = adapters.for_agent(&config.model);
+    local && selected_acp_args(adapter.as_ref(), &config.model, options).is_some() && program_of(config, options).is_ok()
 }
 
 fn toml_string(s: &str) -> String {
@@ -1083,6 +1094,19 @@ pub fn builder_conversation(spec: CliSpec, approver: acp::Approver) -> Box<dyn C
     }
 }
 
+/// A builder conversation that refuses the native fallback when the caller requires ACP. Start
+/// validation checks this earlier too; this guard covers a route that changes before execution.
+pub fn builder_conversation_checked(spec: CliSpec, approver: acp::Approver, require_acp: bool) -> Result<Box<dyn Conversation>, ToolError> {
+    if !require_acp {
+        return Ok(builder_conversation(spec, approver));
+    }
+    let Some(conversation) = acp_for(&spec) else {
+        return Err(ToolError::invalid("YOLO auto-approve requires a local ACP connection, but this backend would use its native CLI runner.")
+            .with_remediation("Choose a local ACP backend such as Mistral Vibe, or turn off YOLO."));
+    };
+    Ok(Box::new(conversation.with_approver(approver)))
+}
+
 /// An ACP conversation for a local backend that enables or requires ACP. The adapter chooses
 /// the tool restrictions for this access mode; questions omit MCP startup flags and never load
 /// the builder's session. Unsupported routes return to the CLI runner, which refuses ACP-only agents.
@@ -1110,6 +1134,7 @@ fn acp_for(spec: &CliSpec) -> Option<AcpConversation> {
     }
     args.extend(adapter.acp_trailing().iter().map(|word| (*word).to_string()));
     let preamble = spec.preamble.clone().unwrap_or_else(|| crate::prompt::cli_preamble(spec.beginner));
+    let preamble = format!("{preamble}{}", adapter.acp_preamble_suffix(access));
     let session_config = adapter.acp_session_config(&spec.options);
     let auth = acp::key_auth_method(&agent).map(str::to_string).zip(spec.key.clone());
     Some(
@@ -1120,6 +1145,7 @@ fn acp_for(spec: &CliSpec) -> Option<AcpConversation> {
             .with_question(spec.question)
             .with_session_config(session_config)
             .with_preamble(preamble)
+            .with_access(access)
             .with_logs(spec.logs.clone())
             .with_auth(auth)
             .with_deep(spec.deep),
@@ -4472,7 +4498,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}'
         reg.register(Arc::new(EchoAgent));
         assert_eq!(
             format!("{reg:?}"),
-            r#"["claude-code", "codex", "gemini-cli", "opencode", "antigravity", "hermes", "maki", "aider", "copilot", "grok", "dsh", "devin", "kimi-code", "zcode", "echo-agent"]"#
+            r#"["claude-code", "codex", "gemini-cli", "opencode", "antigravity", "hermes", "maki", "aider", "copilot", "grok", "dsh", "devin", "kimi-code", "vibe", "zcode", "echo-agent"]"#
         );
     }
 

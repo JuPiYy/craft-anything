@@ -1560,7 +1560,7 @@ fn the_project_row_under_the_prompt_box_stays_reachable_at_200_percent() {
         let feed = h.ctx.data(|d| d.get_temp::<f32>(egui::Id::unique("project-feed-height"))).expect("the feed viewport was recorded");
         let clip = h.ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::unique("project-composer-clip"))).expect("the composer viewport was recorded");
         assert!(feed >= 60.0, "the feed viewport is only {feed} points tall, {case}");
-        for label in ["Send (Enter)", "Approvals", "Change it", "Just ask"] {
+        for label in ["Send (Enter)", "Approvals", "Run modes", "Change it", "Just ask"] {
             let rect = h.get_by_label(label).rect();
             if !clip.contains_rect(rect) {
                 h.get_by_label(label).scroll_to_me();
@@ -5777,7 +5777,10 @@ fn the_switches_under_the_prompt_box_never_overlap() {
         let font = egui::FontId::proportional(craft_anything_ui_egui::theme::SMALL);
         let one_line = h.ctx.fonts_mut(|f| f.layout_no_wrap("or start with /btw to just ask".into(), font, egui::Color32::WHITE)).size();
         assert!(hint.width() >= one_line.x - 0.5 || hint.height() >= 1.5 * one_line.y, "at {width} the hint is cut short: {hint:?}, whole {one_line:?}");
-        assert!(!hint.intersects(title) && !hint.intersects(asking) && !hint.intersects(sending), "at {width}: {hint:?}, {title:?}, {asking:?}");
+        assert!(
+            !hint.intersects(title) && !hint.intersects(asking) && !hint.intersects(sending),
+            "at {width}: hint {hint:?}, title {title:?}, asking {asking:?}, sending {sending:?}"
+        );
         assert!(hint.right() <= width, "at {width} the hint stays in the window: {hint:?}");
         assert!(title.left() >= 0.0 && asking.right() <= width, "at {width} they stay in the window: {title:?}, {asking:?}");
     }

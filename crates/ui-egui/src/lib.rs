@@ -327,6 +327,10 @@ pub enum Done {
         attached: bool,
         /// Existing conversation and delivery receipts, read on the creation worker.
         feed: Vec<state::FeedItem>,
+        /// The session-only run modes chosen on Make, carried to the new project's root.
+        /// `None` leaves an attached project's existing session choice unchanged.
+        autonomous: Option<bool>,
+        yolo: Option<bool>,
     },
     /// A conversation's display copy was read or projected on a worker.
     ProjectFeed {
@@ -659,6 +663,11 @@ pub struct CraftApp {
     /// Projects whose last local start was refused, so the previous failure's Try again line
     /// isn't shown on the refusal card. A start that begins clears it.
     start_refused: std::collections::HashSet<PathBuf>,
+    /// Projects whose next run keeps choosing safe tasks until stopped. Session-only, default off.
+    pub(crate) autonomous: std::collections::HashSet<PathBuf>,
+    /// Projects whose next local-ACP run answers routine approvals through policy (YOLO).
+    /// Session-only, default off; Clean room and explicit refusals still win.
+    pub(crate) yolo: std::collections::HashSet<PathBuf>,
     /// Every project in the projects folder, newest first.
     pub projects: Vec<craft_anything_engine::workspace::Workspace>,
     /// A preview server for a project opened without a run.
@@ -876,6 +885,8 @@ impl CraftApp {
             projects_read: 0,
             workspace_writes: Default::default(),
             start_refused: Default::default(),
+            autonomous: Default::default(),
+            yolo: Default::default(),
             projects: Vec::new(),
             preview: None,
             pins: Vec::new(),
@@ -1835,6 +1846,12 @@ impl CraftApp {
 
     /// A role save ended well: the next choices go out, and a Start that waited for them builds now.
     fn roles_saved_next(&mut self) {
+        // A mode changed while the role was saving invalidates the snapshot. Other draft edits keep
+        // their existing deferred-start behavior; only these safety choices get this comparison.
+        if self.start_after_roles.as_ref().is_some_and(|draft| draft.autonomous != self.state.make.autonomous || draft.yolo != self.state.make.yolo) {
+            self.start_after_roles = None;
+            self.toast(tr("Start was cancelled because the run modes changed while the AI roles were saving. Press Start again."), false);
+        }
         self.save_roles();
         if !self.roles_saving()
             && let Some(draft) = self.start_after_roles.take()
@@ -2317,7 +2334,9 @@ impl CraftApp {
             }
             Done::Facts(f) => self.facts_read(job, Some(f)),
             Done::PicturesAdded(added) => self.pictures_added(added),
-            Done::Created { ws, request, backend, pictures, attached, feed } => self.created(*ws, request, backend, pictures, attached, feed),
+            Done::Created { ws, request, backend, pictures, attached, feed, autonomous, yolo } => {
+                self.created(*ws, request, backend, pictures, feed, crate::project::RunHandoff::new(attached, autonomous, yolo))
+            }
             Done::ProjectFeed { root, items } => self.conversation_read(job, root, items),
             Done::ProjectAnswer { root, id, shown, result, every_new_project } => self.answer_written(job, root, id, shown, result, every_new_project),
             Done::Thumb { path, image } => self.thumb_ready(path, image),

@@ -491,6 +491,22 @@ pub(super) fn added_prompt(notes: &[String]) -> String {
     )
 }
 
+/// The exact reply that ends an autonomous session without inventing more work. It is deliberately
+/// plain language: the reply is shown in the project's feed like any other builder answer.
+pub(super) const NO_MORE_WORK: &str = "No meaningful safe task remains.";
+
+/// The next turn of an autonomous session. Finishing one task does not finish the session: the
+/// builder looks at the actual project and chooses what would help most next, within the person's
+/// original request. The sentinel is explicit so a model that has nothing useful left can stop
+/// instead of making up requirements or repeating completed work.
+pub(super) fn autonomous_prompt(kind: &dyn TargetKind, api_loop: bool) -> String {
+    let build = kind.rebuild_words();
+    let check = next_check(api_loop);
+    format!(
+        "The autonomous session is still running. Finishing the previous task does NOT end the session. Inspect the current app/, your checklist and core_unknowns_show, then choose the next most valuable safe task within the person's original request. Do not repeat completed work, invent new requirements, or make a change just to have something to do. Implement the chosen task in app/, {build}, fix any errors, and {check} Reply with 1-3 plain sentences saying what you chose and changed. If no meaningful safe task remains, reply with exactly {NO_MORE_WORK} and nothing else."
+    )
+}
+
 /// For an agent continuing its own session after its last run stopped part-way (paused, the app
 /// closed, or the computer stopped).
 pub(super) fn continue_prompt(kind: &dyn TargetKind, api_loop: bool) -> String {

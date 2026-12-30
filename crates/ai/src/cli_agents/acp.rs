@@ -7,7 +7,7 @@
 //! [`AcpCore`] is the protocol alone (lines in, lines and events out) so it's tested without a
 //! process; [`AcpConversation`] runs it against the agent through `craft_anything_platform`.
 
-use super::{McpCommand, display_for};
+use super::{Access, McpCommand, display_for};
 use crate::model::Stop;
 use crate::{AgentEvent, Conversation, FailureKind, TurnFailure};
 use craft_anything_engine::tools::interaction_tools::CommandShell;
@@ -37,6 +37,8 @@ pub const ACP_AGENTS: &[(&str, &[&str])] = &[
     ("devin", &["acp"]),
     // Its model goes by `session/set_config_option`, so it has no row in `ACP_MODEL_FLAGS`.
     ("kimi-code", &["acp"]),
+    // `vibe-acp` is already the ACP stdio server and takes no mode arguments.
+    ("vibe", &[]),
 ];
 
 /// Agents whose ACP mode takes the backend's model (`cli_model`), and the flag after the ACP
@@ -195,6 +197,18 @@ pub struct AcpCore {
     opened_with_history: bool,
     /// The adapter asked for `"type": "stdio"` on our MCP server. Off for every other agent.
     typed_mcp: bool,
+    /// The MCP server comes from the process environment ([`AgentAdapter::acp_mcp_via_env`]), so
+    /// `session/new` and `session/load` send an empty `mcpServers` list.
+    env_mcp: bool,
+    /// The runtime approval mode the session must report before a prompt is sent.
+    mode_guard: Option<super::SessionModeGuard>,
+    /// Provider-retry notifications (`_session/retrying`) allowed in one turn before it fails.
+    retry_limit: Option<u32>,
+    /// Retry notifications seen since the current prompt was sent.
+    retries: u32,
+    /// The whole `tool_call` update by tool call id. Vibe's permission requests carry only the
+    /// id, so the title, kind and input are correlated from here.
+    tool_details: HashMap<String, Value>,
     /// The backend's stored key and the `authMethods` id it authenticates with
     /// (`ACP_KEY_AGENTS`), for an agent that asks the host to `authenticate` before a session
     /// opens (Devin needs it; its own CLI sign-in doesn't count). `None` for every other agent,
@@ -240,6 +254,11 @@ impl AcpCore {
             config_queue: VecDeque::new(),
             opened_with_history: false,
             typed_mcp: false,
+            env_mcp: false,
+            mode_guard: None,
+            retry_limit: None,
+            retries: 0,
+            tool_details: HashMap::new(),
             auth: None,
             can_load: false,
             lost: false,
@@ -309,14 +328,17 @@ impl AcpCore {
         let Some(prompt) = self.queued.pop_front() else { return Vec::new() };
         let text = if self.session_has_history { prompt.continuation.unwrap_or(prompt.text) } else { prompt.text };
         self.session_has_history = true;
+        self.retries = 0;
         let params = json!({"sessionId": sid, "prompt": [{"type": "text", "text": text}]});
         vec![self.request("session/prompt", params, Pending::Prompt)]
     }
 
     fn mcp_servers(&self) -> Value {
-        // Questions attach no server. `"type": "stdio"` is only added for an adapter that
-        // requires it (Grok). Other agents keep the payload their sessions already accept.
-        if self.question {
+        // Questions attach no server. An adapter that takes the server from its process
+        // environment gets an empty list: a session list it ignores would only look attached.
+        // `"type": "stdio"` is only added for an adapter that requires it (Grok). Other agents
+        // keep the payload their sessions already accept.
+        if self.question || self.env_mcp {
             return json!([]);
         }
         let mut server = json!({"name": super::MCP_NAME, "command": self.mcp.command, "args": self.mcp.args, "env": []});
@@ -390,6 +412,7 @@ impl AcpCore {
             // session/load replays history before its response, not activity in the new turn.
             (Some("session/update"), None) if self.pending.values().any(|p| *p == Pending::LoadSession) => Vec::new(),
             (Some("session/update"), None) => self.update(msg.get("params").and_then(|p| p.get("update")).unwrap_or(&Value::Null)),
+            (Some("_session/retrying"), None) => self.retried(),
             (Some(_), None) => Vec::new(),
             (None, Some(id)) => self.response(id.as_u64().unwrap_or(0), &msg),
             (None, None) => Vec::new(),
@@ -425,6 +448,21 @@ impl AcpCore {
     fn fail(&mut self, message: String, remediation: Option<String>) -> Vec<Out> {
         self.queued.clear();
         vec![Out::Event(AgentEvent::Error { message, remediation, log: None }), self.turn_done(), Out::TurnEnded]
+    }
+
+    /// A provider-retry notification (`_session/retrying`). An agent that retries forever would
+    /// hold the turn open unattended, so an adapter with a limit fails the turn once the limit
+    /// is passed; without one the notification is ignored, as before.
+    fn retried(&mut self) -> Vec<Out> {
+        let Some(limit) = self.retry_limit else { return Vec::new() };
+        self.retries += 1;
+        if self.retries > limit {
+            return self.fail(
+                format!("{} keeps retrying the model request and gave up after {limit} retries.", self.agent_name),
+                Some("Check the model provider's status and the backend's key, then try again.".into()),
+            );
+        }
+        Vec::new()
     }
 
     fn turn_done(&self) -> Out {
@@ -524,6 +562,38 @@ impl AcpCore {
                 if self.session.is_none() {
                     return self.fail(format!("{} started no session", self.agent_name), None);
                 }
+                // An adapter that needs a runtime approval mode checks it before anything is
+                // prompted: another current mode, a forbidden available mode, or no modes at
+                // all fail the turn closed rather than run unattended.
+                if let Some(guard) = self.mode_guard {
+                    let modes = result.get("modes");
+                    let current = modes.and_then(|m| m.get("currentModeId")).and_then(Value::as_str).unwrap_or_default();
+                    let available: Vec<&str> = modes
+                        .and_then(|m| m.get("availableModes"))
+                        .and_then(Value::as_array)
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|m| m.get("id").and_then(Value::as_str))
+                        .collect();
+                    let forbidden = available.iter().find(|id| guard.forbidden_available.contains(id));
+                    if current != guard.current || forbidden.is_some() || modes.is_none() {
+                        let seen = if modes.is_none() { "no approval modes".to_string() } else { format!("mode {current:?}, available {available:?}") };
+                        // Forget the refused session (and a refused load), so the next message
+                        // opens a fresh session and checks its mode again instead of failing on
+                        // the same saved one forever.
+                        self.session = None;
+                        if kind == Pending::LoadSession {
+                            self.resume = None;
+                        }
+                        return self.fail(
+                            format!("{} opened a session without the required approval mode: {seen}. Nothing was run.", self.agent_name),
+                            Some(format!(
+                                "Start {} so its runtime approval mode is {:?} and {:?} is not offered, then try again.",
+                                self.agent_name, guard.current, guard.forbidden_available
+                            )),
+                        );
+                    }
+                }
                 // Ready waits until the queued overrides are applied. Grok's `--model` flag does
                 // not survive `session/new`; the saved default comes back and has to be set here.
                 self.opened_with_history = kind == Pending::LoadSession;
@@ -568,14 +638,28 @@ impl AcpCore {
             // turn an unexpected permission request into an approval card for the person.
             return vec![Out::Send(json!({"jsonrpc": "2.0", "id": id, "result": {"outcome": {"outcome": "cancelled"}}}).to_string())];
         }
-        let call = params.get("toolCall").unwrap_or(&Value::Null);
+        let mut call = params.get("toolCall").cloned().unwrap_or(Value::Null);
+        // Vibe's permission request carries only the tool call id; the title, kind, input and
+        // locations come from the `tool_call` update that preceded it. An unknown id, or a
+        // request that already carries its details, stays as it arrived.
+        if call.is_object()
+            && let Some(stored) = call.get("toolCallId").and_then(Value::as_str).and_then(|id| self.tool_details.get(id))
+        {
+            for key in ["title", "kind", "rawInput", "locations"] {
+                if call.get(key).is_none_or(Value::is_null)
+                    && let Some(value) = stored.get(key)
+                {
+                    call[key] = value.clone();
+                }
+            }
+        }
         let s = |k: &str| call.get(k).and_then(Value::as_str).unwrap_or_default().to_string();
         let call_id = format!("acp-perm-{}", id.as_u64().map(|n| n.to_string()).unwrap_or_else(|| id.to_string()));
         let options = params.get("options").and_then(Value::as_array).cloned().unwrap_or_default();
         let title = if s("title").is_empty() { "Use a tool".to_string() } else { s("title") };
         self.asks.insert(call_id.clone(), (id, options));
         if self.decides {
-            let (tool, input) = policy_action(call);
+            let (tool, input) = policy_action(&call);
             return vec![Out::Decide { call_id, tool, input }];
         }
         vec![Out::Event(AgentEvent::ConsentNeeded {
@@ -620,6 +704,29 @@ impl AcpCore {
         out
     }
 
+    /// Forget an unfinished turn after its owned process was killed. The next message starts a
+    /// fresh session: loading this one could repeat actions whose result nobody received.
+    fn reset_after_stop(&mut self) -> Vec<Out> {
+        self.queued.clear();
+        self.pending.clear();
+        self.asks.clear();
+        self.config_queue.clear();
+        self.tools.clear();
+        self.tool_details.clear();
+        self.session = None;
+        self.resume = None;
+        self.ready = false;
+        self.session_has_history = false;
+        self.opened_with_history = false;
+        self.failure = None;
+        self.lost = false;
+        self.retries = 0;
+        let mut out = self.end_thought();
+        out.push(Out::Event(AgentEvent::Status { text: "Stopped.".into() }));
+        out.extend([self.turn_done(), Out::TurnEnded]);
+        out
+    }
+
     fn update(&mut self, u: &Value) -> Vec<Out> {
         let s = |k: &str| u.get(k).and_then(Value::as_str).unwrap_or_default().to_string();
         let text = || u.pointer("/content/text").and_then(Value::as_str).unwrap_or_default().to_string();
@@ -638,6 +745,9 @@ impl AcpCore {
                 let id = s("toolCallId");
                 let title = if s("title").is_empty() { s("kind") } else { s("title") };
                 self.tools.insert(id.clone(), title.clone());
+                // Keep the whole update: an agent whose permission requests carry only the call
+                // id (Vibe) gets its title, kind and input correlated from here.
+                self.tool_details.insert(id.clone(), u.clone());
                 let started = AgentEvent::ToolStarted { call_id: id.clone(), tool: title, input: u.get("rawInput").cloned().unwrap_or(Value::Null) };
                 return match finished(u, &id, self.tools.get(&id).cloned().unwrap_or_default()) {
                     Some(f) => vec![Out::Event(started), Out::Event(f)],
@@ -751,6 +861,8 @@ pub struct AcpConversation {
     auth: Option<(String, String)>,
     /// The run is in Deep mode; otherwise our CLI the agent runs stays in Clean room.
     deep: bool,
+    /// What this run may do with files; adapters shape their per-run environment from it.
+    access: Access,
 }
 
 impl AcpConversation {
@@ -893,12 +1005,19 @@ impl AcpConversation {
             session_config: Vec::new(),
             auth: None,
             deep: false,
+            access: Access::Build,
         }
     }
 
     /// The run's mode, passed to our CLI the agent runs ([`craft_anything_engine::agent_env_value`]).
     pub fn with_deep(mut self, deep: bool) -> Self {
         self.deep = deep;
+        self
+    }
+
+    /// What this run may do with files; the adapter shapes its per-run environment from it.
+    pub fn with_access(mut self, access: Access) -> Self {
+        self.access = access;
         self
     }
 
@@ -917,6 +1036,9 @@ impl AcpConversation {
         core.question = self.question;
         core.sign_in_fix = self.adapter.sign_in_fix();
         core.typed_mcp = self.adapter.acp_mcp_stdio_type();
+        core.env_mcp = self.adapter.acp_mcp_via_env();
+        core.mode_guard = self.adapter.acp_session_mode_guard();
+        core.retry_limit = self.adapter.acp_retry_limit();
         core.config_queue = VecDeque::from(self.session_config.clone());
         if self.approver.is_some() {
             core = core.deciding();
@@ -932,7 +1054,13 @@ impl AcpConversation {
             .cwd(&self.cwd)
             // Our own CLI, started from inside the agent, calls tools as an agent (not the person),
             // in the run's mode.
-            .env(craft_anything_engine::AGENT_ENV, craft_anything_engine::agent_env_value(self.deep))
+            .env(craft_anything_engine::AGENT_ENV, craft_anything_engine::agent_env_value(self.deep));
+        // The adapter's per-run environment (Vibe's approval policy and MCP server list). It
+        // applies to this process only; the person's saved agent config is never written.
+        for (key, value) in self.adapter.acp_process_env(&self.mcp, self.access) {
+            proc = proc.env(key, value);
+        }
+        let mut proc = proc
             .stdin(StdinMode::Piped)
             // One process serves the whole chat; a builder turn may take hours.
             .timeout(Duration::from_secs(24 * 3600))
@@ -1087,7 +1215,20 @@ impl Conversation for AcpConversation {
     }
 
     fn stop(&mut self) {
-        self.with_core(AcpCore::cancel);
+        // An agent without `session/cancel` (Vibe) is stopped by killing the owned process; the
+        // unfinished session is forgotten so its last actions are never repeated unattended.
+        if !self.adapter.acp_stop_kills_process() {
+            self.with_core(AcpCore::cancel);
+            return;
+        }
+        if !self.is_busy() {
+            return;
+        }
+        if let Some(mut process) = self.proc.take() {
+            process.kill_and_wait(Duration::from_secs(3));
+        }
+        self.resume = None;
+        self.with_core(AcpCore::reset_after_stop);
     }
 
     fn is_busy(&self) -> bool {

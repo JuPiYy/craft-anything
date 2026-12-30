@@ -15,6 +15,7 @@ mod hermes;
 mod kimi_code;
 mod maki;
 mod opencode;
+mod vibe;
 mod zcode;
 pub use aider::Aider;
 pub use antigravity::Antigravity;
@@ -26,6 +27,7 @@ pub use hermes::Hermes;
 pub use kimi_code::KimiCode;
 pub use maki::Maki;
 pub use opencode::OpenCode;
+pub use vibe::Vibe;
 pub use zcode::ZCode;
 
 /// What a run's arguments are built from.
@@ -51,6 +53,17 @@ pub struct ArgsCx<'a> {
     /// a folder of that run's own, which the caller deletes when the run is over. `None`: this
     /// run keeps nothing, or the folder couldn't be made.
     pub run_dir: Option<&'a Path>,
+}
+
+/// The runtime approval mode an ACP session must report before a prompt is sent
+/// ([`AgentAdapter::acp_session_mode_guard`]). Vibe reports it in the `session/new` and
+/// `session/load` result under `modes`.
+#[derive(Debug, Clone, Copy)]
+pub struct SessionModeGuard {
+    /// The required `modes.currentModeId` (`ask` for Vibe).
+    pub current: &'static str,
+    /// `modes.availableModes[].id` values that must not be offered (`auto-approve` for Vibe).
+    pub forbidden_available: &'static [&'static str],
 }
 
 /// One way of driving an agent CLI.
@@ -134,6 +147,38 @@ pub trait AgentAdapter: Send + Sync {
     /// before the conversation is ready. Each value is sent as a JSON string. The default sets none.
     fn acp_session_config(&self, _options: &BackendOptions) -> Vec<(String, String)> {
         Vec::new()
+    }
+    /// Whether stopping must kill the owned local process because the agent has no `session/cancel`.
+    /// The next message starts a fresh session rather than continuing an unfinished turn.
+    fn acp_stop_kills_process(&self) -> bool {
+        false
+    }
+    /// The MCP server reaches the agent through the process environment instead of the
+    /// `session/new`/`session/load` `mcpServers` list, which then stays empty. Vibe reads its
+    /// servers from `VIBE_MCP_SERVERS`; a session list it ignores would only look attached.
+    fn acp_mcp_via_env(&self) -> bool {
+        false
+    }
+    /// Environment for the ACP process, built from the run's MCP command and access mode. Applied on
+    /// top of the inherited environment at spawn; the person's saved agent config is never written.
+    fn acp_process_env(&self, _mcp: &McpCommand, _access: Access) -> Vec<(String, String)> {
+        Vec::new()
+    }
+    /// A runtime approval mode the opened or loaded session must report before any prompt is
+    /// sent. The turn fails closed when the session reports another current mode, lists a
+    /// forbidden available mode, or reports no modes at all.
+    fn acp_session_mode_guard(&self) -> Option<SessionModeGuard> {
+        None
+    }
+    /// After this many provider-retry notifications (`_session/retrying`) in one turn, the turn
+    /// fails instead of retrying forever. `None` ignores the notifications.
+    fn acp_retry_limit(&self) -> Option<u32> {
+        None
+    }
+    /// Added to the preamble of every message this agent receives over ACP, for this access mode.
+    /// The default adds nothing.
+    fn acp_preamble_suffix(&self, _access: Access) -> &'static str {
+        ""
     }
     /// Refuse backend options that could bypass this adapter's restrictions, before its ACP
     /// process starts. The refusal is kept on the conversation and reported by `send`.
@@ -387,6 +432,7 @@ impl AgentAdapters {
                 Arc::new(DeepSeekHarness),
                 Arc::new(Devin),
                 Arc::new(KimiCode),
+                Arc::new(Vibe),
                 Arc::new(ZCode::new()),
             ],
         }
